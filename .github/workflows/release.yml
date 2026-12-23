@@ -24,6 +24,17 @@ jobs:
             echo "Tag v$tag does not match manifest version $version" >&2
             exit 1
           fi
+      - name: Read the release notes from the tag message
+        run: |
+          # The checkout may hold the tag without its message.
+          git fetch --force --no-tags origin "$GITHUB_REF:$GITHUB_REF"
+          # Drop the tag headers and a signature, if any.
+          git cat-file tag "$GITHUB_REF_NAME" |
+            sed '1,/^$/d; /^-----BEGIN /,$d' > "$RUNNER_TEMP/notes.md"
+          if [ "$(head -n 1 "$RUNNER_TEMP/notes.md")" != "## Changelog" ]; then
+            echo "The tag message must start with '## Changelog'" >&2
+            exit 1
+          fi
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.5.0
@@ -34,11 +45,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Drop the "by @author" credit that generated notes add to each change.
-          gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
-            -f tag_name="$GITHUB_REF_NAME" \
-            --jq '.body | gsub(" by @[^ ]+ in https://"; " in https://")' \
-            > "$RUNNER_TEMP/notes.md"
           gh release create "$GITHUB_REF_NAME" dist/*.zip \
             --title "$GITHUB_REF_NAME" \
             --notes-file "$RUNNER_TEMP/notes.md"
