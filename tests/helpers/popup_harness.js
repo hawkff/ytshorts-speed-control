@@ -1,313 +1,125 @@
-/**
- * Dependency-free harness that runs the REAL popup script (src/popup.js)
- * against fake DOM and WebExtension doubles.
- *
- * Copyright (C) 2026 hawkff
- * SPDX-License-Identifier: AGPL-3.0-or-later
- */
+// Copyright (C) 2026 hawkff
+// SPDX-License-Identifier: AGPL-3.0-or-later
 import "../../lib/speed.js";
 import "../../lib/settings.js";
+import { flush, replaceGlobals } from "./globals.js";
 
-// Each start imports the script under a new query string, which makes the
-// module loader evaluate a fresh copy, like opening the popup.
-let popupRuns = 0;
+// A new query string per run makes the module loader evaluate a fresh copy,
+// like opening the popup.
+let runs = 0;
+const html = await Bun.file(`${import.meta.dir}/../../src/popup.html`).text();
 
-/** Create a manually-settled promise for scripting async outcomes. */
-export function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise;
-    reject = rejectPromise;
-  });
-  return { promise, resolve, reject };
-}
-
-/** IDs the popup collects via document.getElementById. */
-const ELEMENT_IDS = [
-  "status",
-  "current-speed",
-  "slider",
-  "presets",
-  "custom-form",
-  "custom-input",
-  "reset",
-  "enable-on-watch",
-  "hint-up",
-  "hint-down",
-  "hint-reset",
-];
-
-/**
- * Minimal element double covering everything the popup script touches:
- * textContent, value, checked, dataset, classList.toggle/contains,
- * querySelectorAll, appendChild, and async-aware event dispatch.
- */
-function createFakeElement(tagName = "div") {
+function createFakeElement() {
   const listeners = new Map();
   const classes = new Set();
-  const el = {
-    tagName: String(tagName).toUpperCase(),
+  return {
     textContent: "",
     value: "",
     checked: false,
-    type: "",
-    className: "",
     dataset: {},
     children: [],
     classList: {
-      toggle(name, force) {
-        const target = force === undefined ? !classes.has(name) : !!force;
-        if (target) classes.add(name);
-        else classes.delete(name);
-        return target;
-      },
-      contains(name) {
-        return classes.has(name);
-      },
+      toggle: (name, on) => (on ? classes.add(name) : classes.delete(name)),
+      contains: (name) => classes.has(name),
     },
-    querySelectorAll(selector) {
-      const cls = String(selector).replace(/^\./, "");
-      const matches = [];
-      const walk = (node) => {
-        for (const child of node.children) {
-          if (child.className === cls || child.classList.contains(cls)) {
-            matches.push(child);
-          }
-          walk(child);
-        }
-      };
-      walk(el);
-      return matches;
+    querySelectorAll() {
+      return this.children;
     },
     appendChild(child) {
-      el.children.push(child);
-      return child;
+      this.children.push(child);
     },
-    addEventListener(type, listener) {
-      const entries = listeners.get(type) ?? [];
-      entries.push(listener);
-      listeners.set(type, entries);
-    },
-    removeEventListener(type, listener) {
-      const entries = listeners.get(type) ?? [];
-      listeners.set(
-        type,
-        entries.filter((entry) => entry !== listener),
-      );
-    },
-    /**
-     * Fire an event and await every (possibly async) handler. Callers that
-     * script overlapping operations can hold the returned promise instead of
-     * awaiting it immediately.
-     */
-    dispatch(type, init = {}) {
-      const event = { type, preventDefault() {}, target: el, ...init };
-      const results = [];
-      for (const listener of [...(listeners.get(type) ?? [])]) {
-        results.push(listener(event));
-      }
-      return Promise.all(results).then(() => undefined);
-    },
-    click() {
-      return el.dispatch("click");
-    },
+    addEventListener: (type, listener) => listeners.set(type, listener),
+    /** Fire an event; resolves when its (possibly async) handler is done. */
+    dispatch: async (type) => listeners.get(type)({ preventDefault() {} }),
   };
-  return el;
 }
 
 /**
- * Run a fresh instance of the real popup script.
+ * Run a fresh copy of the real popup script against browser doubles, pass its
+ * environment to `body`, then restore the globals.
  *
  * Options:
- * - `tab`: active tab (default a YouTube Shorts tab); pass `null` for none.
- * - `stored`: object resolved by the bootstrap storage.local.get.
- * - `storageGetError`: reject the bootstrap storage.local.get.
- * - `onStorageGet(keys)`: override the startup read, including delayed results.
- * - `state`: GET_STATE response; when omitted GET_STATE rejects (no content
- *   script), which the popup treats as "no live page".
- * - `onStorageSet(value, call)`: outcome for each storage.local.set call
- *   (return/resolve for success, throw/reject for failure). Defaults to
- *   success.
- * - `onOperationMessage(message, call)`: outcome for each non-GET_STATE
- *   tabs.sendMessage call. Defaults to `{ ok: true }`.
- *
- * Every fake API call is recorded (in invocation order) in `env.calls`.
- *
- * @param {object} [options]
- * @returns {Promise<object>}
+ * - `url`: the active tab's address (default a YouTube Short).
+ * - `stored`: the startup storage read, or a promise for it.
+ * - `state`: the GET_STATE response, or a promise for it. Without it no content
+ *   script answers.
+ * - `onSave(call)` / `onSend(call)`: run for each save and each change sent to
+ *   the page, with the call number; throw or reject to make it fail.
  */
-export async function startPopup(options = {}) {
-  const globalKeys = ["browser", "chrome", "document"];
-  const descriptors = new Map(
-    globalKeys.map((key) => [
-      key,
-      Object.getOwnPropertyDescriptor(globalThis, key),
-    ]),
-  );
-  let restored = false;
-
-  const calls = [];
+export async function withPopup(options, body) {
+  const { url = "https://www.youtube.com/shorts/example", stored = {} } =
+    options;
   const els = {};
-  for (const id of ELEMENT_IDS) {
-    els[id] = createFakeElement(
-      id === "slider" || id === "custom-input" || id === "enable-on-watch"
-        ? "input"
-        : id === "custom-form"
-          ? "form"
-          : "div",
-    );
-  }
+  const saves = [];
+  const messages = [];
+  let sends = 0;
 
-  const tab =
-    "tab" in options
-      ? options.tab
-      : { id: 1, url: "https://www.youtube.com/shorts/example" };
-
-  let setCalls = 0;
-  let messageCalls = 0;
-
-  const extensionApi = {
-    tabs: {
-      query(query) {
-        calls.push({ api: "tabs.query", query });
-        return Promise.resolve(tab ? [tab] : []);
-      },
-      sendMessage(_tabId, message) {
-        calls.push({ api: "sendMessage", message });
-        if (message && message.type === "GET_STATE") {
-          return "state" in options
-            ? Promise.resolve(options.state)
-            : Promise.reject(new Error("no content script"));
-        }
-        messageCalls += 1;
-        if (options.onOperationMessage) {
-          const call = messageCalls;
-          return Promise.resolve().then(() =>
-            options.onOperationMessage(message, call),
-          );
-        }
-        return Promise.resolve({ ok: true });
-      },
-    },
-    storage: {
-      local: {
-        get(keys) {
-          calls.push({ api: "storage.get", keys });
-          if (options.storageGetError) {
-            return Promise.reject(new Error("storage get failed"));
-          }
-          if (options.onStorageGet) {
-            return Promise.resolve().then(() => options.onStorageGet(keys));
-          }
-          return Promise.resolve({ ...(options.stored ?? {}) });
-        },
-        set(value) {
-          calls.push({ api: "storage.set", value });
-          setCalls += 1;
-          if (options.onStorageSet) {
-            const call = setCalls;
-            return Promise.resolve().then(() =>
-              options.onStorageSet(value, call),
-            );
-          }
-          return Promise.resolve();
-        },
-      },
-    },
-  };
-
-  const fakeDocument = {
-    readyState: "complete",
-    getElementById(id) {
-      return els[id] ?? null;
-    },
-    createElement(tag) {
-      return createFakeElement(tag);
-    },
-    addEventListener() {},
-    removeEventListener() {},
-  };
-
-  function defineGlobal(key, value) {
-    Object.defineProperty(globalThis, key, {
-      configurable: true,
-      writable: true,
-      value,
-    });
-  }
-
-  function restoreDescriptors() {
-    if (restored) return;
-    restored = true;
-    for (const key of [...globalKeys].reverse()) {
-      const descriptor = descriptors.get(key);
-      if (descriptor) {
-        Object.defineProperty(globalThis, key, descriptor);
-      } else {
-        delete globalThis[key];
-      }
-    }
-  }
-
-  defineGlobal("browser", extensionApi);
-  defineGlobal("chrome", undefined);
-  defineGlobal("document", fakeDocument);
-
-  /**
-   * Drain the microtask queue deterministically. Every fake API resolves in
-   * microtasks (no timers), so a bounded number of turns settles any chain
-   * that is not intentionally deferred by the test.
-   */
-  async function flush(turns = 100) {
-    for (let i = 0; i < turns; i++) await Promise.resolve();
-  }
-
-  try {
-    await import(`../../src/popup.js?run=${++popupRuns}`);
-    // Drain startup unless a test deliberately holds an API response pending.
-    await flush();
-  } catch (error) {
-    restoreDescriptors();
-    throw error;
-  }
-
-  return {
+  const env = {
     els,
-    calls,
-    flush,
-    presetButtons() {
-      return els.presets.querySelectorAll(".preset-btn");
+    saves,
+    messages,
+    get speed() {
+      return els["current-speed"].textContent;
     },
-    /** Click a preset button; returns the handler completion promise. */
-    clickPreset(speed) {
-      const btn = this.presetButtons().find(
-        (candidate) => candidate.dataset.speed === String(speed),
-      );
-      if (!btn) throw new Error(`no preset button for ${speed}`);
-      return btn.click();
+    get watchEnabled() {
+      return els["enable-on-watch"].checked;
     },
-    /** Type into the custom field and submit; returns handler promise. */
+    get status() {
+      const { textContent, classList } = els.status;
+      return { text: textContent, warn: classList.contains("warn") };
+    },
+    get presets() {
+      return els.presets.children;
+    },
     submitCustom(value) {
-      els["custom-input"].value = String(value);
+      els["custom-input"].value = value;
       return els["custom-form"].dispatch("submit");
     },
-    /** Flip the enable-on-watch checkbox; returns handler promise. */
-    toggleEnableOnWatch(checked) {
+    toggleWatch(checked) {
       els["enable-on-watch"].checked = checked;
       return els["enable-on-watch"].dispatch("change");
     },
-    clickReset() {
-      return els.reset.click();
-    },
-    status() {
-      return {
-        text: els.status.textContent,
-        warn: els.status.classList.contains("warn"),
-      };
-    },
-    restore() {
-      restoreDescriptors();
-    },
   };
+
+  const restore = replaceGlobals({
+    browser: {
+      tabs: {
+        query: async () => [{ id: 1, url }],
+        async sendMessage(_tabId, message) {
+          messages.push(message);
+          if (message.type === "GET_STATE") {
+            if ("state" in options) return options.state;
+            throw new Error("no content script");
+          }
+          await options.onSend?.(++sends);
+          return { ok: true };
+        },
+      },
+      storage: {
+        local: {
+          get: async () => stored,
+          async set(value) {
+            saves.push(value);
+            await options.onSave?.(saves.length);
+          },
+        },
+      },
+    },
+    document: {
+      getElementById(id) {
+        if (!html.includes(`id="${id}"`)) return null;
+        els[id] ??= createFakeElement();
+        return els[id];
+      },
+      createElement: createFakeElement,
+    },
+  });
+  try {
+    await import(`../../src/popup.js?run=${++runs}`);
+    await flush();
+    await body(env);
+  } finally {
+    await flush();
+    restore();
+  }
 }
