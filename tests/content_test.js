@@ -104,6 +104,17 @@ test("a key pressed during startup steps from the saved speed", async () => {
   });
 });
 
+test("a popup speed beats a shortcut queued before it", async () => {
+  const read = Promise.withResolvers();
+  await withContentScript({ storageRead: read.promise }, async (env) => {
+    await env.press("]");
+    const reply = env.send("SET_SPEED", 3);
+    read.resolve({ speed: 2 });
+    assert.equal((await reply).speed, 3);
+    assert.deepEqual(env.storageWrites.at(-1), { speed: 3 });
+  });
+});
+
 test("GET_STATE during startup answers with the stored values", async () => {
   const read = Promise.withResolvers();
   const options = { path: WATCH, storageRead: read.promise };
@@ -277,8 +288,11 @@ for (const [source, optOut] of [
       assert.equal(video.paused, true);
       assert.equal(video.playbackRate, 1);
       assert.deepEqual(pauseSweeps(env), []);
-      // Taking over a setting must not write it back.
-      assert.deepEqual(env.storageWrites, []);
+      // Writing back a storage event would loop.
+      assert.deepEqual(
+        env.storageWrites,
+        source === "message" ? [{ settings: { enableOnWatch: false } }] : [],
+      );
       const state = await env.send("GET_STATE");
       assert.deepEqual(state.settings, { enableOnWatch: false });
 
@@ -426,12 +440,12 @@ for (const [name, key, init, options] of [
 
 // ---- Popup speed changes and the badge ------------------------------------
 
-testOnVideo("a popup speed applies without a second save", async (env, v) => {
+testOnVideo("a popup speed applies and is saved", async (env, v) => {
   const reply = await env.send("SET_SPEED", 3);
   assert.equal(reply.ok, true);
   assert.equal(reply.speed, 3);
   assert.deepEqual(v.rateWrites, [2, 3]);
-  assert.deepEqual(env.storageWrites, []);
+  assert.deepEqual(env.storageWrites, [{ speed: 3 }]);
 });
 
 /** DOM parent whose appendChild moves a child like the real one. */

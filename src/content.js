@@ -149,6 +149,15 @@
     if (isActivePage()) {
       showIndicator(`\u26A1 ${Speed.formatSpeed(desiredSpeed)}`);
     }
+    save({ speed: desiredSpeed });
+  }
+
+  async function save(values) {
+    try {
+      await extensionApi.storage.local.set(values);
+    } catch (err) {
+      console.error("[YTShortsSpeed] storage.set failed", err);
+    }
   }
 
   // ---- Pause / play -----------------------------------------------------
@@ -310,21 +319,15 @@
     loaded.then(() => {
       const step = action === "up" ? KEYBOARD_STEP : -KEYBOARD_STEP;
       setSpeed(action === "reset" ? Speed.DEFAULT_SPEED : desiredSpeed + step);
-      saveSpeed();
     });
-  }
-
-  async function saveSpeed() {
-    try {
-      await extensionApi.storage.local.set({ speed: desiredSpeed });
-    } catch (err) {
-      console.error("[YTShortsSpeed] storage.set failed", err);
-    }
   }
 
   // ---- Popup messages and storage changes -------------------------------
 
-  /** The popup saves its changes itself; here they only take effect. */
+  /**
+   * The popup has saved its change already. Saving it again here makes storage
+   * end on the change this page applied last, such as after a queued shortcut.
+   */
   function onMessage(message, _sender, sendResponse) {
     loaded.then(() => {
       if (message.type === "SET_SPEED") {
@@ -332,6 +335,7 @@
       } else if (message.type === "SET_SETTINGS") {
         settings = normalizeSettings(message.value);
         reapply();
+        save({ settings });
       }
       sendResponse({
         ok: true,
