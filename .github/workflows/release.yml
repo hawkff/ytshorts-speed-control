@@ -28,9 +28,9 @@ jobs:
         run: |
           # The checkout may hold the tag without its message.
           git fetch --force --no-tags origin "$GITHUB_REF:$GITHUB_REF"
-          git tag --list "$GITHUB_REF_NAME" \
-            --format='%(contents:subject)%0a%0a%(contents:body)' \
-            > "$RUNNER_TEMP/notes.md"
+          # Drop the tag headers and a signature, if any.
+          git cat-file tag "$GITHUB_REF_NAME" |
+            sed '1,/^$/d; /^-----BEGIN /,$d' > "$RUNNER_TEMP/notes.md"
           if [ "$(head -n 1 "$RUNNER_TEMP/notes.md")" != "## Changelog" ]; then
             echo "The tag message must start with '## Changelog'" >&2
             exit 1
