@@ -406,6 +406,7 @@ for (const [name, key, init, options] of [
   ["Ctrl+P", "p", { ctrlKey: true }],
   ["Shift+P, YouTube's previous-video key,", "P", { shiftKey: true }],
   ["a held ]", "]", { repeat: true }],
+  ["an inherited property name", "toString", {}],
   ["typing in a field", "]", { target: textField }],
   ["a regular video without opt-in", "]", {}, { path: WATCH }],
 ]) {

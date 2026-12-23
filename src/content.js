@@ -270,6 +270,7 @@
   // layouts where the brackets sit elsewhere or need AltGr.
 
   const SHORTCUTS = {
+    __proto__: null, // or a key named "toString" would match
     "]": "up",
     BracketRight: "up",
     "[": "down",
