@@ -116,10 +116,13 @@ and content-script behavior.
 
 1. Bump `version` in `manifest.json`.
 2. Run `bun run check` and commit.
-3. Tag the commit `v<version>` and push the tag.
+3. Write the release notes to a file that starts with `## Changelog`.
+4. Tag the commit with
+   `git tag -a v<version> -F <notes file> --cleanup=verbatim` and push the tag.
 
 The release workflow checks that the tag matches the manifest version, builds
-both ZIPs, and publishes a GitHub release with them.
+both ZIPs, and publishes a GitHub release with them. The tag message becomes the
+release notes.
 
 ## License
 

@@ -106,12 +106,20 @@ test("a key pressed during startup steps from the saved speed", async () => {
 
 test("a popup speed beats a shortcut queued before it", async () => {
   const read = Promise.withResolvers();
-  await withContentScript({ storageRead: read.promise }, async (env) => {
+  const video = new FakeVideo();
+  const options = { videos: [video], storageRead: read.promise };
+  await withContentScript(options, async (env) => {
     await env.press("]");
     const reply = env.send("SET_SPEED", 3);
     read.resolve({ speed: 2 });
     assert.equal((await reply).speed, 3);
-    assert.deepEqual(env.storageWrites.at(-1), { speed: 3 });
+    assert.deepEqual(env.storageWrites, [{ speed: 2.25 }, { speed: 3 }]);
+
+    // The browser reports both writes back to the page.
+    for (const { speed } of [...env.storageWrites]) {
+      await env.changeStorage({ speed: { newValue: speed } });
+    }
+    assert.equal(video.playbackRate, 3);
   });
 });
 
