@@ -13,13 +13,8 @@
   box-sizing: border-box;
 }
 
-html,
 body {
   margin: 0;
-  padding: 0;
-}
-
-body {
   width: 280px;
   padding: 14px;
   background: var(--bg);
@@ -84,38 +79,41 @@ body {
   margin-bottom: 14px;
 }
 
-.preset-btn {
-  padding: 7px 0;
+button,
+.custom-input {
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--surface);
   color: var(--text);
-  font-size: 12px;
+  font-size: 13px;
+}
+
+button {
   font-weight: 600;
   cursor: pointer;
+}
+
+button:hover {
+  background: var(--surface-hover);
+}
+
+:focus-visible {
+  outline: 2px solid #4d90fe;
+  outline-offset: 1px;
+}
+
+.preset-btn {
+  padding: 7px 0;
+  font-size: 12px;
   transition:
     background 0.12s ease,
     border-color 0.12s ease;
-}
-
-.preset-btn:hover {
-  background: var(--surface-hover);
 }
 
 .preset-btn.active {
   background: var(--accent);
   border-color: var(--accent);
   color: var(--accent-text);
-}
-
-.preset-btn:focus-visible,
-.custom-input:focus-visible,
-.custom-apply:focus-visible,
-.reset:focus-visible,
-.setting-checkbox:focus-visible,
-.slider:focus-visible {
-  outline: 2px solid #4d90fe;
-  outline-offset: 1px;
 }
 
 .custom-form {
@@ -134,42 +132,15 @@ body {
   flex: 1;
   min-width: 0;
   padding: 7px 8px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--surface);
-  color: var(--text);
-  font-size: 13px;
 }
 
 .custom-apply {
   padding: 7px 12px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--surface);
-  color: var(--text);
-  font-size: 13px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.custom-apply:hover {
-  background: var(--surface-hover);
 }
 
 .reset {
   width: 100%;
   padding: 9px 0;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--surface);
-  color: var(--text);
-  font-size: 13px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.reset:hover {
-  background: var(--surface-hover);
 }
 
 .settings {
@@ -203,7 +174,6 @@ body {
 .setting-title {
   font-size: 13px;
   font-weight: 600;
-  color: var(--text);
 }
 
 .setting-desc {

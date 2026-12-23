@@ -106,16 +106,15 @@ The content script and popup share `lib/speed.js` and `lib/settings.js`. MV3
 content scripts can't load ES modules without a bundler, so these files are
 classic scripts that attach their API to `globalThis`.
 
-`manifest.json` targets Chrome. `manifest.firefox.json` must match it except for
-the Firefox metadata in `browser_specific_settings`, and the packaging script
-puts the matching manifest in each archive. The ZIPs contain only the files
-listed in `sharedFiles` in `scripts/package.js`, so add any new runtime file
-there. Tests cover speed calculations, settings, popup interactions,
-content-script behavior, and manifest consistency.
+`manifest.json` is the manifest for both browsers. `manifest.firefox.json` holds
+only the Firefox metadata, which the packaging script adds to the Firefox ZIP.
+Each ZIP contains the manifest, the license, the PNG icons, and everything in
+`lib/` and `src/`. Tests cover speed calculations, settings, popup interactions,
+and content-script behavior.
 
 ### Releasing
 
-1. Bump `version` in both manifests.
+1. Bump `version` in `manifest.json`.
 2. Run `bun run check` and commit.
 3. Tag the commit `v<version>` and push the tag.
 

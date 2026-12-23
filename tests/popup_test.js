@@ -1,577 +1,347 @@
-/**
- * Tests for the real popup script (src/popup.js) via the popup harness.
- *
- * Copyright (C) 2026 hawkff
- * SPDX-License-Identifier: AGPL-3.0-or-later
- */
+// Copyright (C) 2026 hawkff
+// SPDX-License-Identifier: AGPL-3.0-or-later
 import { test } from "bun:test";
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
-import { deferred, startPopup } from "./helpers/popup_harness.js";
+import { flush } from "./helpers/globals.js";
+import { withPopup } from "./helpers/popup_harness.js";
 
-function storageSetCalls(env) {
-  return env.calls.filter((call) => call.api === "storage.set");
+const OFF = { enableOnWatch: false };
+const ON = { enableOnWatch: true };
+
+// The error text must never reach the status line.
+function fail() {
+  throw new Error("SENTINEL");
 }
 
-test("bootstrap renders the stored speed and all presets", async () => {
-  let env;
-  try {
-    env = await startPopup({ stored: { speed: 1.5 } });
+function testPopup(name, options, body) {
+  test(name, () => withPopup(options, body));
+}
 
-    assert.deepEqual(env.els["current-speed"].textContent, "1.5x");
-    assert.deepEqual(env.els.slider.value, "1.5");
-    assert.deepEqual(env.els.slider.ariaValueText, "1.5x");
-    assert.deepEqual(env.presetButtons().length, 10);
+testPopup(
+  "startup shows the saved speed and all presets",
+  { stored: { speed: 1.5 } },
+  ({ els, presets, speed }) => {
+    assert.equal(speed, "1.5x");
+    assert.equal(els.slider.value, "1.5");
+    assert.equal(els.slider.ariaValueText, "1.5x");
+    assert.equal(presets.length, 10);
     // Only the matching preset reports itself as pressed.
     assert.deepEqual(
-      env
-        .presetButtons()
+      presets
         .filter((btn) => btn.ariaPressed === "true")
         .map((btn) => btn.dataset.speed),
       ["1.5"],
     );
-  } finally {
-    env?.restore();
-  }
-});
+  },
+);
 
-test("slider speaks the real speed, also while dragging", async () => {
-  let env;
-  try {
-    // 8x is past the slider's 4x end, where the thumb stops.
-    env = await startPopup({ stored: { speed: 8 } });
-    assert.deepEqual(env.els.slider.ariaValueText, "8x");
+testPopup(
+  "the slider speaks the real speed, also while dragging",
+  // 8x is past the slider's 4x end, where the thumb stops.
+  { stored: { speed: 8 } },
+  async (env) => {
+    assert.equal(env.els.slider.ariaValueText, "8x");
 
     env.els.slider.value = "2.5";
     await env.els.slider.dispatch("input");
-
-    assert.deepEqual(env.els["current-speed"].textContent, "2.5x");
-    assert.deepEqual(env.els.slider.ariaValueText, "2.5x");
+    assert.equal(env.speed, "2.5x");
+    assert.equal(env.els.slider.ariaValueText, "2.5x");
     // A drag only previews; releasing the slider saves.
-    assert.deepEqual(storageSetCalls(env), []);
-  } finally {
-    env?.restore();
-  }
-});
+    assert.deepEqual(env.saves, []);
+    await env.els.slider.dispatch("change");
+    assert.deepEqual(env.saves, [{ speed: 2.5 }]);
+  },
+);
 
-test("speed: storage and live success report full success", async () => {
-  let env;
-  try {
-    env = await startPopup({ stored: { speed: 1.5 } });
+testPopup(
+  "presets and reset save their speed and tell the page",
+  { stored: { speed: 1.5 } },
+  async (env) => {
+    const preset = env.presets.find((btn) => btn.dataset.speed === "3");
+    await preset.dispatch("click");
+    assert.equal(env.speed, "3x");
+    await env.els.reset.dispatch("click");
+    assert.equal(env.speed, "1x");
+    assert.deepEqual(env.saves, [{ speed: 3 }, { speed: 1 }]);
+    assert.deepEqual(env.messages.slice(1), [
+      { type: "SET_SPEED", value: 3 },
+      { type: "SET_SPEED", value: 1 },
+    ]);
+  },
+);
 
-    await env.submitCustom(2);
-
-    assert.deepEqual(env.els["current-speed"].textContent, "2x");
-    assert.deepEqual(env.els["custom-input"].value, "");
-    assert.deepEqual(env.status(), { text: "Saved 2x.", warn: false });
-  } finally {
-    env?.restore();
-  }
-});
-
-test("speed: total failure reverts and warns, keeps input", async () => {
-  let env;
-  try {
-    env = await startPopup({
-      stored: { speed: 1.5 },
-      onStorageSet() {
-        throw new Error("storage down");
-      },
-      onOperationMessage() {
-        throw new Error("no receiver");
-      },
-    });
-
-    await env.submitCustom(2);
-
-    assert.deepEqual(env.els["current-speed"].textContent, "1.5x");
-    assert.deepEqual(env.els["custom-input"].value, "2");
-    assert.deepEqual(env.status(), {
-      text: "Couldn't save or apply that speed.",
+testPopup(
+  "an invalid custom speed is refused and kept for editing",
+  { stored: { speed: 1.5 } },
+  async (env) => {
+    await env.submitCustom("0");
+    assert.equal(env.speed, "1.5x");
+    assert.equal(env.els["custom-input"].value, "0");
+    assert.deepEqual(env.saves, []);
+    assert.deepEqual(env.status, {
+      text: "Enter a speed between 0.1 and 16.",
       warn: true,
     });
-  } finally {
-    env?.restore();
-  }
-});
+  },
+);
 
-test("speed: live-only success keeps state and warns about saving", async () => {
-  let env;
-  try {
-    env = await startPopup({
-      stored: { speed: 1.5 },
-      onStorageSet() {
-        throw new Error("storage down");
-      },
-    });
-
-    await env.submitCustom(2);
-
-    assert.deepEqual(env.els["current-speed"].textContent, "2x");
-    assert.deepEqual(env.els["custom-input"].value, "");
-    assert.deepEqual(env.status(), {
+for (const [outcome, failures, speedStatus, settingStatus] of [
+  [
+    "saved and applied",
+    {},
+    { text: "Saved 2x.", warn: false },
+    { text: "Setting saved.", warn: false },
+  ],
+  [
+    "only applied",
+    { onSave: fail },
+    {
       text: "Speed set for this tab, but couldn't save the speed.",
       warn: true,
-    });
-  } finally {
-    env?.restore();
-  }
-});
-
-test("speed: storage-only success keeps state and asks to reload", async () => {
-  let env;
-  try {
-    env = await startPopup({
-      stored: { speed: 1.5 },
-      onOperationMessage() {
-        throw new Error("no receiver");
-      },
-    });
-
-    await env.submitCustom(2);
-
-    assert.deepEqual(env.els["current-speed"].textContent, "2x");
-    assert.deepEqual(env.els["custom-input"].value, "");
-    assert.deepEqual(env.status(), {
-      text: "Saved 2x. Open or reload YouTube to apply it.",
-      warn: true,
-    });
-  } finally {
-    env?.restore();
-  }
-});
-
-test("settings: storage and live success report saved", async () => {
-  let env;
-  try {
-    env = await startPopup({
-      stored: { settings: { enableOnWatch: false } },
-    });
-    assert.equal(env.els["enable-on-watch"].checked, false);
-
-    await env.toggleEnableOnWatch(true);
-
-    assert(env.els["enable-on-watch"].checked);
-    assert.deepEqual(env.status(), { text: "Setting saved.", warn: false });
-  } finally {
-    env?.restore();
-  }
-});
-
-test("settings: total failure reverts checkbox and warns", async () => {
-  let env;
-  try {
-    env = await startPopup({
-      stored: { settings: { enableOnWatch: false } },
-      onStorageSet() {
-        throw new Error("storage down");
-      },
-      onOperationMessage() {
-        throw new Error("no receiver");
-      },
-    });
-
-    await env.toggleEnableOnWatch(true);
-
-    assert.equal(env.els["enable-on-watch"].checked, false);
-    assert.deepEqual(env.status(), {
-      text: "Couldn't save or apply that setting.",
-      warn: true,
-    });
-  } finally {
-    env?.restore();
-  }
-});
-
-test("settings: storage-only success stays checked and asks to reload", async () => {
-  let env;
-  try {
-    env = await startPopup({
-      stored: { settings: { enableOnWatch: false } },
-      onOperationMessage() {
-        throw new Error("no receiver");
-      },
-    });
-
-    await env.toggleEnableOnWatch(true);
-
-    assert(env.els["enable-on-watch"].checked);
-    assert.deepEqual(env.status(), {
-      text: "Setting saved. Open or reload YouTube to apply it.",
-      warn: true,
-    });
-  } finally {
-    env?.restore();
-  }
-});
-
-test("settings: live-only success stays checked and warns about saving", async () => {
-  let env;
-  try {
-    env = await startPopup({
-      stored: { settings: { enableOnWatch: false } },
-      onStorageSet() {
-        throw new Error("storage down");
-      },
-    });
-
-    await env.toggleEnableOnWatch(true);
-
-    assert(env.els["enable-on-watch"].checked);
-    assert.deepEqual(env.status(), {
+    },
+    {
       text: "Applied for this tab, but couldn't save the setting.",
       warn: true,
-    });
-  } finally {
-    env?.restore();
-  }
-});
+    },
+  ],
+  [
+    "only saved",
+    { onSend: fail },
+    { text: "Saved 2x. Open or reload YouTube to apply it.", warn: true },
+    { text: "Setting saved. Open or reload YouTube to apply it.", warn: true },
+  ],
+  [
+    "neither",
+    { onSave: fail, onSend: fail },
+    { text: "Couldn't save or apply that speed.", warn: true },
+    { text: "Couldn't save or apply that setting.", warn: true },
+  ],
+]) {
+  const works = outcome !== "neither";
+  testPopup(
+    `a change that is ${outcome} says so`,
+    { stored: { speed: 1.5, settings: OFF }, ...failures },
+    async (env) => {
+      await env.submitCustom("2");
+      assert.equal(env.speed, works ? "2x" : "1.5x");
+      assert.equal(env.els["custom-input"].value, works ? "" : "2");
+      assert.deepEqual(env.status, speedStatus);
 
-test("speed: overlapping requests are serialized and stale failure cannot touch the UI", async () => {
-  const olderStorage = deferred();
-  const newerStorage = deferred();
-  let env;
-  try {
-    env = await startPopup({
-      stored: { speed: 1.5 },
-      onStorageSet(_value, call) {
-        return call === 1 ? olderStorage.promise : newerStorage.promise;
-      },
-      onOperationMessage(_message, call) {
-        if (call === 1) throw new Error("no receiver");
-        return { ok: true };
-      },
-    });
-    const bootstrapStatus = env.status();
-
-    // Older operation: storage stays pending, so its side effects block the
-    // queue.
-    const older = env.submitCustom(2);
-    await env.flush();
-    assert.deepEqual(storageSetCalls(env).length, 1);
-    assert.deepEqual(storageSetCalls(env)[0].value, { speed: 2 });
-
-    // Newer operation renders optimistically but must not reach storage yet.
-    const newer = env.submitCustom(3);
-    await env.flush();
-    assert.deepEqual(storageSetCalls(env).length, 1);
-    assert.deepEqual(env.els["current-speed"].textContent, "3x");
-
-    // Older fails completely, but it is stale: no rollback, no status, and
-    // it must not clear the newer input.
-    olderStorage.reject(new Error("storage down"));
-    await older;
-    assert.deepEqual(env.els["current-speed"].textContent, "3x");
-    assert.deepEqual(env.els["custom-input"].value, "3");
-    assert.deepEqual(env.status(), bootstrapStatus);
-
-    // Newer proceeds only after the older settled, and wins the UI.
-    await env.flush();
-    assert.deepEqual(storageSetCalls(env).length, 2);
-    assert.deepEqual(storageSetCalls(env)[1].value, { speed: 3 });
-    newerStorage.resolve();
-    await newer;
-    assert.deepEqual(env.els["current-speed"].textContent, "3x");
-    assert.deepEqual(env.els["custom-input"].value, "");
-    assert.deepEqual(env.status(), { text: "Saved 3x.", warn: false });
-  } finally {
-    env?.restore();
-  }
-});
-
-test("settings: overlapping requests are serialized and stale failure cannot revert", async () => {
-  const olderStorage = deferred();
-  const newerStorage = deferred();
-  let env;
-  try {
-    env = await startPopup({
-      stored: { settings: { enableOnWatch: false } },
-      onStorageSet(_value, call) {
-        return call === 1 ? olderStorage.promise : newerStorage.promise;
-      },
-      onOperationMessage(_message, call) {
-        if (call === 1) throw new Error("no receiver");
-        return { ok: true };
-      },
-    });
-    const bootstrapStatus = env.status();
-
-    // Older operation turns the setting on; storage stays pending.
-    const older = env.toggleEnableOnWatch(true);
-    await env.flush();
-    assert.deepEqual(storageSetCalls(env).length, 1);
-    assert.deepEqual(storageSetCalls(env)[0].value, {
-      settings: { enableOnWatch: true },
-    });
-
-    // Newer operation flips it back off; must not reach storage yet.
-    const newer = env.toggleEnableOnWatch(false);
-    await env.flush();
-    assert.deepEqual(storageSetCalls(env).length, 1);
-    assert.equal(env.els["enable-on-watch"].checked, false);
-
-    // Older fails completely but is stale: no revert, no status change.
-    olderStorage.reject(new Error("storage down"));
-    await older;
-    assert.equal(env.els["enable-on-watch"].checked, false);
-    assert.deepEqual(env.status(), bootstrapStatus);
-
-    // Newer proceeds and reports success.
-    await env.flush();
-    assert.deepEqual(storageSetCalls(env).length, 2);
-    assert.deepEqual(storageSetCalls(env)[1].value, {
-      settings: { enableOnWatch: false },
-    });
-    newerStorage.resolve();
-    await newer;
-    assert.equal(env.els["enable-on-watch"].checked, false);
-    assert.deepEqual(env.status(), { text: "Setting saved.", warn: false });
-  } finally {
-    env?.restore();
-  }
-});
-
-test("raw API error details never reach the status line", async () => {
-  let env;
-  try {
-    env = await startPopup({
-      stored: { speed: 1.5, settings: { enableOnWatch: false } },
-      onStorageSet() {
-        throw new Error("SENTINEL_STORAGE_FAILURE");
-      },
-      onOperationMessage() {
-        throw new Error("SENTINEL_MESSAGE_FAILURE");
-      },
-    });
-
-    await env.submitCustom(2);
-    assert.equal(env.els.status.textContent.includes("SENTINEL"), false);
-
-    await env.toggleEnableOnWatch(true);
-    assert.equal(env.els.status.textContent.includes("SENTINEL"), false);
-  } finally {
-    env?.restore();
-  }
-});
-
-test("popup startup: stale reads preserve accepted edits and rollback values", async () => {
-  for (const delayedRead of ["storage", "state"]) {
-    const initialRead = deferred();
-    const initial = { speed: 1.5, settings: { enableOnWatch: false } };
-    let fail = false;
-    let env;
-    try {
-      env = await startPopup({
-        stored: initial,
-        onStorageGet: () =>
-          delayedRead === "storage" ? initialRead.promise : initial,
-        state: delayedRead === "state" ? initialRead.promise : initial,
-        onStorageSet() {
-          if (fail) throw new Error("storage down");
-        },
-        onOperationMessage() {
-          if (fail) throw new Error("no receiver");
-          return { ok: true };
-        },
-      });
-      await env.submitCustom(2);
-      await env.toggleEnableOnWatch(true);
-      const status = env.status();
-      initialRead.resolve(initial);
-      await env.flush();
-
-      assert.deepEqual(env.els["current-speed"].textContent, "2x", delayedRead);
-      assert.deepEqual(env.els["enable-on-watch"].checked, true, delayedRead);
-      assert.deepEqual(env.status(), status, delayedRead);
-
-      fail = true;
-      await env.submitCustom(3);
-      await env.toggleEnableOnWatch(false);
-      assert.deepEqual(env.els["current-speed"].textContent, "2x", delayedRead);
-      assert.deepEqual(env.els["enable-on-watch"].checked, true, delayedRead);
-    } finally {
-      initialRead.resolve(initial);
-      await env?.flush();
-      env?.restore();
-    }
-  }
-});
-
-test("popup startup: an edit does not discard the other field's initial value", async () => {
-  for (const edited of ["speed", "settings"]) {
-    const initialRead = deferred();
-    const initial = { speed: 1.5, settings: { enableOnWatch: true } };
-    let env;
-    try {
-      env = await startPopup({ stored: initial, state: initialRead.promise });
-      if (edited === "speed") await env.submitCustom(2);
-      else await env.toggleEnableOnWatch(false);
-      initialRead.resolve(initial);
-      await env.flush();
-
-      assert.deepEqual(
-        env.els["current-speed"].textContent,
-        edited === "speed" ? "2x" : "1.5x",
-      );
-      assert.deepEqual(env.els["enable-on-watch"].checked, edited === "speed");
-    } finally {
-      initialRead.resolve(initial);
-      await env?.flush();
-      env?.restore();
-    }
-  }
-});
-
-test("popup startup: failed early edits still receive the stored baseline", async () => {
-  const initialRead = deferred();
-  const initial = { speed: 1.5, settings: { enableOnWatch: true } };
-  let env;
-  try {
-    env = await startPopup({
-      stored: initial,
-      state: initialRead.promise,
-      onStorageSet() {
-        throw new Error("storage down");
-      },
-      onOperationMessage() {
-        throw new Error("no receiver");
-      },
-    });
-    await env.submitCustom(2);
-    await env.toggleEnableOnWatch(false);
-    const status = env.status();
-    initialRead.resolve(initial);
-    await env.flush();
-
-    assert.deepEqual(env.els["current-speed"].textContent, "1.5x");
-    assert.deepEqual(env.els["enable-on-watch"].checked, true);
-    assert.deepEqual(env.status(), status);
-    assert.deepEqual(env.status().warn, true);
-  } finally {
-    initialRead.resolve(initial);
-    await env?.flush();
-    env?.restore();
-  }
-});
-
-test("popup startup: pending edits survive initialization and settle correctly", async () => {
-  for (const fail of [false, true]) {
-    const initialRead = deferred();
-    const pendingSave = deferred();
-    const initial = { speed: 1.5, settings: { enableOnWatch: true } };
-    let env;
-    try {
-      env = await startPopup({
-        stored: initial,
-        state: initialRead.promise,
-        async onStorageSet() {
-          await pendingSave.promise;
-          if (fail) throw new Error("storage down");
-        },
-        onOperationMessage() {
-          if (fail) throw new Error("no receiver");
-          return { ok: true };
-        },
-      });
-      const submitted = env.submitCustom(2);
-      const toggled = env.toggleEnableOnWatch(false);
-      initialRead.resolve(initial);
-      await env.flush();
-      assert.deepEqual(env.els["current-speed"].textContent, "2x");
-      assert.deepEqual(env.els["enable-on-watch"].checked, false);
-
-      pendingSave.resolve();
-      await Promise.all([submitted, toggled]);
-      assert.deepEqual(
-        env.els["current-speed"].textContent,
-        fail ? "1.5x" : "2x",
-      );
-      assert.deepEqual(env.els["enable-on-watch"].checked, fail);
-    } finally {
-      initialRead.resolve(initial);
-      pendingSave.resolve();
-      await env?.flush();
-      env?.restore();
-    }
-  }
-});
-
-test("speed status: inactive watch pages report saving, not playback", async () => {
-  let env;
-  try {
-    env = await startPopup({
-      tab: { id: 1, url: "https://www.youtube.com/watch?v=example" },
-      state: {
-        speed: 1,
-        isWatch: true,
-        settings: { enableOnWatch: false },
-      },
-    });
-    await env.submitCustom(2);
-    assert.deepEqual(env.status(), { text: "Saved 2x.", warn: false });
-    assert.deepEqual(env.els["enable-on-watch"].checked, false);
-  } finally {
-    env?.restore();
-  }
-});
-
-test("speed status: Shorts startup reports the selected speed", async () => {
-  let env;
-  try {
-    env = await startPopup({ state: { speed: 2, isShorts: true } });
-    assert.deepEqual(env.status(), {
-      text: "Selected speed: 2x.",
-      warn: false,
-    });
-  } finally {
-    env?.restore();
-  }
-});
-
-test("popup startup: a YouTube tab that does not answer asks for a reload", async () => {
-  let env;
-  try {
-    // The default tab is a YouTube Short; without `state` nothing answers.
-    env = await startPopup();
-    assert.deepEqual(env.status(), {
-      text: "Reload this tab to control playback.",
-      warn: true,
-    });
-  } finally {
-    env?.restore();
-  }
-});
-
-test("popup startup: live state is requested without waiting for storage", async () => {
-  const storageRead = deferred();
-  let env;
-  try {
-    env = await startPopup({
-      onStorageGet: () => storageRead.promise,
-      state: { speed: 2, isShorts: true },
-    });
-    assert(
-      env.calls.some(
-        (call) =>
-          call.api === "sendMessage" && call.message.type === "GET_STATE",
-      ),
-    );
-
-    storageRead.resolve({ speed: 1.5 });
-    await env.flush();
-    assert.deepEqual(env.els["current-speed"].textContent, "2x");
-  } finally {
-    storageRead.resolve({});
-    await env?.flush();
-    env?.restore();
-  }
-});
-
-test("custom input: the browser accepts every speed the parser does", async () => {
-  const html = await readFile(
-    new URL("../src/popup.html", import.meta.url),
-    "utf8",
+      await env.toggleWatch(true);
+      assert.equal(env.watchEnabled, works);
+      assert.deepEqual(env.status, settingStatus);
+    },
   );
+}
+
+for (const [field, change, read, saves] of [
+  [
+    "speed",
+    [(env) => env.submitCustom("2"), (env) => env.submitCustom("3")],
+    (env) => env.speed,
+    [{ speed: 2 }, { speed: 3 }],
+  ],
+  [
+    "settings",
+    [(env) => env.toggleWatch(true), (env) => env.toggleWatch(false)],
+    (env) => env.watchEnabled,
+    [{ settings: ON }, { settings: OFF }],
+  ],
+]) {
+  test(`${field}: overlapping changes run in order; a stale failure is silent`, async () => {
+    const saving = [Promise.withResolvers(), Promise.withResolvers()];
+    const options = {
+      stored: { speed: 1.5, settings: OFF },
+      onSave: (call) => saving[call - 1].promise,
+      onSend: (call) => call === 1 && fail(),
+    };
+    await withPopup(options, async (env) => {
+      const startStatus = env.status;
+      const older = change[0](env);
+      await flush();
+      const newer = change[1](env);
+      await flush();
+      const latest = read(env);
+      // The newer change shows at once but waits for the older one to settle.
+      assert.deepEqual(env.saves, saves.slice(0, 1));
+
+      saving[0].reject(new Error("storage down"));
+      await older;
+      assert.equal(read(env), latest);
+      assert.deepEqual(env.status, startStatus);
+      if (field === "speed") assert.equal(env.els["custom-input"].value, "3");
+
+      await flush();
+      assert.deepEqual(env.saves, saves);
+      saving[1].resolve();
+      await newer;
+      assert.equal(read(env), latest);
+      assert.equal(env.els["custom-input"].value, "");
+      assert.equal(env.status.warn, false);
+    });
+  });
+}
+
+// ---- Edits made while the popup is still starting -------------------------
+
+for (const slow of ["stored", "state"]) {
+  test(`startup: a late ${slow} read keeps edits and their rollback values`, async () => {
+    const initial = { speed: 1.5, settings: OFF };
+    const read = Promise.withResolvers();
+    let broken = false;
+    const failLater = () => broken && fail();
+    const options = {
+      stored: initial,
+      state: initial,
+      [slow]: read.promise,
+      onSave: failLater,
+      onSend: failLater,
+    };
+    await withPopup(options, async (env) => {
+      await env.submitCustom("2");
+      await env.toggleWatch(true);
+      const { status } = env;
+      read.resolve(initial);
+      await flush();
+      assert.equal(env.speed, "2x");
+      assert.equal(env.watchEnabled, true);
+      assert.deepEqual(env.status, status);
+
+      broken = true;
+      await env.submitCustom("3");
+      await env.toggleWatch(false);
+      assert.equal(env.speed, "2x");
+      assert.equal(env.watchEnabled, true);
+    });
+  });
+}
+
+for (const [name, edit, speed, watch] of [
+  ["speed", (env) => env.submitCustom("2"), "2x", true],
+  ["settings", (env) => env.toggleWatch(false), "1.5x", false],
+]) {
+  test(`startup: editing ${name} keeps the other field's saved value`, async () => {
+    const initial = { speed: 1.5, settings: ON };
+    const read = Promise.withResolvers();
+    const options = { stored: initial, state: read.promise };
+    await withPopup(options, async (env) => {
+      await edit(env);
+      read.resolve(initial);
+      await flush();
+      assert.equal(env.speed, speed);
+      assert.equal(env.watchEnabled, watch);
+    });
+  });
+}
+
+test("startup: failed early edits still get the saved values", async () => {
+  const initial = { speed: 1.5, settings: ON };
+  const read = Promise.withResolvers();
+  const options = {
+    stored: initial,
+    state: read.promise,
+    onSave: fail,
+    onSend: fail,
+  };
+  await withPopup(options, async (env) => {
+    await env.submitCustom("2");
+    await env.toggleWatch(false);
+    const { status } = env;
+    read.resolve(initial);
+    await flush();
+    assert.equal(env.speed, "1.5x");
+    assert.equal(env.watchEnabled, true);
+    assert.deepEqual(env.status, status);
+    assert.equal(status.warn, true);
+  });
+});
+
+for (const works of [true, false]) {
+  test(`startup: pending edits that ${works ? "succeed" : "fail"} settle after it`, async () => {
+    const initial = { speed: 1.5, settings: ON };
+    const read = Promise.withResolvers();
+    const saving = Promise.withResolvers();
+    const options = {
+      stored: initial,
+      state: read.promise,
+      onSave: () => saving.promise,
+      onSend: () => works || fail(),
+    };
+    await withPopup(options, async (env) => {
+      const edits = [env.submitCustom("2"), env.toggleWatch(false)];
+      read.resolve(initial);
+      await flush();
+      assert.equal(env.speed, "2x");
+      assert.equal(env.watchEnabled, false);
+
+      if (works) saving.resolve();
+      else saving.reject(new Error("storage down"));
+      await Promise.all(edits);
+      assert.equal(env.speed, works ? "2x" : "1.5x");
+      assert.equal(env.watchEnabled, !works);
+    });
+  });
+}
+
+test("startup asks the page without waiting for storage", async () => {
+  const read = Promise.withResolvers();
+  const options = { stored: read.promise, state: { speed: 2, isShorts: true } };
+  await withPopup(options, async (env) => {
+    assert.deepEqual(env.messages, [{ type: "GET_STATE" }]);
+    read.resolve({ speed: 1.5 });
+    await flush();
+    assert.equal(env.speed, "2x");
+  });
+});
+
+const watchPage = { speed: 2, isWatch: true };
+for (const [name, options, text, warn] of [
+  [
+    "another site",
+    { url: "https://example.test/" },
+    "Open a YouTube tab to control playback.",
+    true,
+  ],
+  [
+    "a YouTube tab that does not answer",
+    {},
+    "Reload this tab to control playback.",
+    true,
+  ],
+  [
+    "a Short",
+    { state: { speed: 2, isShorts: true } },
+    "Selected speed: 2x.",
+    false,
+  ],
+  [
+    "a regular video with opt-in",
+    { state: { ...watchPage, settings: ON } },
+    "Selected speed: 2x.",
+    false,
+  ],
+  [
+    "a regular video without opt-in",
+    { state: { ...watchPage, settings: OFF } },
+    "Enable below to control regular videos.",
+    false,
+  ],
+  [
+    "another YouTube page",
+    { state: { speed: 2 } },
+    "Speed applies on Shorts (and videos, if enabled).",
+    false,
+  ],
+]) {
+  testPopup(`startup status on ${name}`, options, (env) => {
+    assert.deepEqual(env.status, { text, warn });
+  });
+}
+
+// ---- Custom input ---------------------------------------------------------
+
+test("the browser accepts every custom speed the parser does", async () => {
+  const html = await Bun.file(`${import.meta.dir}/../src/popup.html`).text();
   const input = html.match(/<input[^>]*id="custom-input"[^>]*>/)?.[0] ?? "";
   const { SPEED_MIN, SPEED_MAX } = globalThis.YTShortsSpeed;
 
@@ -586,23 +356,16 @@ test("custom input: the browser accepts every speed the parser does", async () =
   }
 });
 
-test("custom draft: successful submission preserves newly typed text", async () => {
-  let pendingSave = deferred();
-  let env;
-  try {
-    env = await startPopup({ onStorageSet: () => pendingSave.promise });
-    for (const draft of ["3", "2.00"]) {
-      pendingSave = deferred();
-      const submitted = env.submitCustom(2);
-      await env.flush();
+for (const draft of ["3", "2.00"]) {
+  test(`saving keeps ${draft} typed meanwhile`, async () => {
+    const saving = Promise.withResolvers();
+    await withPopup({ onSave: () => saving.promise }, async (env) => {
+      const submitted = env.submitCustom("2");
+      await flush();
       env.els["custom-input"].value = draft;
-      pendingSave.resolve();
+      saving.resolve();
       await submitted;
-      assert.deepEqual(env.els["custom-input"].value, draft);
-    }
-  } finally {
-    pendingSave.resolve();
-    await env?.flush();
-    env?.restore();
-  }
-});
+      assert.equal(env.els["custom-input"].value, draft);
+    });
+  });
+}

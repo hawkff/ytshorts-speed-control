@@ -1,450 +1,195 @@
+// Copyright (C) 2026 hawkff
+// SPDX-License-Identifier: AGPL-3.0-or-later
 import "../../lib/speed.js";
 import "../../lib/settings.js";
+import { flush, replaceGlobals } from "./globals.js";
 
-// Each start imports the script under a new query string, which makes the
-// module loader evaluate a fresh copy, like a page load.
-let contentScriptRuns = 0;
+// Each run imports the script under a new query string, which makes the module
+// loader evaluate a fresh copy, like a page load.
+let runs = 0;
 
-/**
- * Build a configurable video double for the real content script.
- * @param {object} [options]
- * @returns {object}
- */
-export function createFakeVideo(options = {}) {
-  const listeners = new Map();
-  const rect = {
-    left: options.rect?.left ?? 0,
-    top: options.rect?.top ?? 0,
-    width: options.rect?.width ?? 0,
-    height: options.rect?.height ?? 0,
-  };
-  rect.right = options.rect?.right ?? rect.left + rect.width;
-  rect.bottom = options.rect?.bottom ?? rect.top + rect.height;
+/** A video double: playing, sourced and fully visible unless told otherwise. */
+export class FakeVideo extends EventTarget {
+  paused = false;
+  ended = false;
+  readyState = 4;
+  currentSrc = "https://example.test/video.mp4";
+  rect = { left: 100, top: 100, width: 400, height: 400 };
+  /** What closest() finds: the player that owns this video. */
+  player = null;
+  rateWrites = [];
+  pauseCalls = 0;
+  playCalls = 0;
+  rectReads = 0;
+  #rate = 1;
 
-  let playbackRate = options.playbackRate ?? 1;
-  const video = {
-    paused: options.paused ?? true,
-    ended: options.ended ?? false,
-    readyState: options.readyState ?? 4,
-    currentSrc: options.currentSrc ?? "",
-    src: options.src ?? "",
-    rateWrites: [],
-    pauseCalls: 0,
-    playCalls: 0,
-    rectReads: 0,
-    addEventListener(type, listener) {
-      const entries = listeners.get(type) ?? [];
-      entries.push(listener);
-      listeners.set(type, entries);
-    },
-    removeEventListener(type, listener) {
-      const entries = listeners.get(type) ?? [];
-      listeners.set(
-        type,
-        entries.filter((entry) => entry !== listener),
-      );
-    },
-    getBoundingClientRect() {
-      video.rectReads += 1;
-      return { ...rect };
-    },
-    closest(selector) {
-      return typeof options.closest === "function"
-        ? options.closest(selector)
-        : (options.closest ?? null);
-    },
-    pause() {
-      video.pauseCalls += 1;
-      video.paused = true;
-    },
-    play() {
-      video.playCalls += 1;
-      video.paused = false;
-      return Promise.resolve();
-    },
-    emit(type) {
-      for (const listener of [...(listeners.get(type) ?? [])]) {
-        listener.call(video);
-      }
-    },
-    clearEventListeners() {
-      listeners.clear();
-    },
-  };
+  constructor(overrides = {}) {
+    super();
+    Object.assign(this, overrides);
+  }
+  get playbackRate() {
+    return this.#rate;
+  }
+  set playbackRate(value) {
+    this.#rate = value;
+    this.rateWrites.push(value);
+  }
+  getBoundingClientRect() {
+    this.rectReads += 1;
+    const { left, top, width, height } = this.rect;
+    return { ...this.rect, right: left + width, bottom: top + height };
+  }
+  closest() {
+    return this.player;
+  }
+  pause() {
+    this.pauseCalls += 1;
+    this.paused = true;
+  }
+  async play() {
+    this.playCalls += 1;
+    this.paused = false;
+  }
+  emit(type) {
+    this.dispatchEvent(new Event(type));
+  }
+}
 
-  Object.defineProperty(video, "playbackRate", {
-    configurable: true,
-    enumerable: true,
-    get() {
-      return playbackRate;
-    },
-    set(value) {
-      playbackRate = value;
-      video.rateWrites.push(value);
-    },
-  });
-
-  return video;
+/** Element double; `editable` is the answer to the text-field selector. */
+export class FakeElement {
+  style = {};
+  editable = false;
+  matches() {
+    return this.editable;
+  }
 }
 
 /**
- * Execute a fresh instance of the real content script against dependency-free
- * browser and DOM doubles.
+ * Run a fresh copy of the real content script against browser doubles, pass
+ * its environment to `body`, then restore the globals.
  *
- * @param {object} [options]
- * @returns {Promise<object>}
+ * Options: `path` (default a Short), `videos`, `stored`, `body` (the
+ * document's), and `storageRead`, a promise that replaces the startup read.
  */
-export async function startContentScript(options = {}) {
-  const globalKeys = [
-    "browser",
-    "chrome",
-    "document",
-    "location",
-    "MutationObserver",
-    "Element",
-    "HTMLElement",
-    "KeyboardEvent",
-    "innerWidth",
-    "innerHeight",
-    "requestAnimationFrame",
-    "setTimeout",
-    "clearTimeout",
-    "setInterval",
-    "clearInterval",
-    "addEventListener",
-    "removeEventListener",
-  ];
-  const descriptors = new Map(
-    globalKeys.map((key) => [
-      key,
-      Object.getOwnPropertyDescriptor(globalThis, key),
-    ]),
-  );
-  const videos = options.videos ?? [];
-  const stored = options.stored ?? {};
-  const runtimeListeners = [];
-  const storageListeners = [];
-  const globalListeners = new Map();
-  const mutationObservers = [];
-  const animationFrames = new Map();
+export async function withContentScript(options, body) {
+  const { path = "/shorts/example", videos = [], stored = {} } = options;
+  const window = new EventTarget();
   const timers = new Map();
-  const createdElements = [];
+  const frames = [];
+  const elements = [];
   const storageWrites = [];
-  let queryCount = 0;
   let nextHandle = 1;
-  let restored = false;
-  let storageSettled = !options.deferStorageGet;
+  let queryCount = 0;
+  let onMessage;
+  let onStorageChange;
+  let onMutation = () => {};
 
-  const listenersReadyDeferred = deferred();
-  const readyDeferred = deferred();
-  const storageDeferred = deferred();
-
-  class FakeElement {
-    constructor() {
-      this.tagName = "DIV";
-      this.isContentEditable = false;
-    }
-
-    getAttribute() {
-      return null;
-    }
-  }
-
-  class FakeHTMLElement extends FakeElement {
-    constructor() {
-      super();
-      this.style = {};
-    }
-  }
-
-  class FakeKeyboardEvent {
-    constructor(type, init = {}) {
-      this.type = type;
-      this.key = init.key ?? "";
-      this.code = init.code ?? "";
-      this.target = init.target ?? null;
-      this.repeat = init.repeat ?? false;
-      this.ctrlKey = init.ctrlKey ?? false;
-      this.metaKey = init.metaKey ?? false;
-      this.altKey = init.altKey ?? false;
-      this.shiftKey = init.shiftKey ?? false;
-      this.altGraphKey = init.altGraphKey ?? false;
-      this.defaultPrevented = false;
-      this.immediatePropagationStopped = false;
-    }
-
-    getModifierState(name) {
-      return name === "AltGraph" && !!this.altGraphKey;
-    }
-
-    preventDefault() {
-      this.defaultPrevented = true;
-    }
-
-    stopImmediatePropagation() {
-      this.immediatePropagationStopped = true;
-    }
-  }
-
-  class FakeMutationObserver {
-    constructor(callback) {
-      this.callback = callback;
-      this.connected = false;
-      mutationObservers.push(this);
-    }
-
-    observe() {
-      this.connected = true;
-    }
-
-    disconnect() {
-      this.connected = false;
-    }
-  }
-
-  const documentElement = {
-    clientWidth: options.innerWidth ?? 1000,
-    clientHeight: options.innerHeight ?? 1000,
+  const addTimer = (kind) => (callback, delay) => {
+    timers.set(nextHandle, { kind, callback, delay, handle: nextHandle });
+    return nextHandle++;
   };
+  const clearTimer = (handle) => timers.delete(handle);
+  const location = {};
   const document = {
-    // The script must start while this still says "loading". The double has
-    // no addEventListener, so a wait for DOMContentLoaded throws.
-    readyState: options.readyState ?? "complete",
     body: options.body ?? null,
-    fullscreenElement: options.fullscreenElement ?? null,
-    documentElement,
-    querySelectorAll(selector) {
-      if (selector === "video") queryCount += 1;
-      return selector === "video" ? [...videos] : [];
+    fullscreenElement: null,
+    querySelectorAll() {
+      queryCount += 1;
+      return videos;
     },
-    getElementById(id) {
-      return createdElements.find((element) => element.id === id) ?? null;
-    },
+    getElementById: (id) => elements.find((el) => el.id === id) ?? null,
     createElement() {
-      const element = new FakeHTMLElement();
-      createdElements.push(element);
-      return element;
+      elements.push(new FakeElement());
+      return elements.at(-1);
     },
   };
-
-  const extensionApi = {
-    runtime: {
-      onMessage: {
-        addListener(listener) {
-          runtimeListeners.push(listener);
-          resolveListenersReady();
-        },
-      },
-    },
-    storage: {
-      local: {
-        get() {
-          return options.deferStorageGet
-            ? storageDeferred.promise
-            : Promise.resolve({ ...stored });
-        },
-        set(value) {
-          storageWrites.push(value);
-          return Promise.resolve();
-        },
-      },
-      onChanged: {
-        addListener(listener) {
-          storageListeners.push(listener);
-          resolveListenersReady();
-        },
-      },
-    },
-  };
-
-  function resolveListenersReady() {
-    if (runtimeListeners.length > 0 && storageListeners.length > 0) {
-      listenersReadyDeferred.resolve();
-    }
-  }
-
-  function fakeSetTimeout(callback, delay = 0, ...args) {
-    const handle = nextHandle++;
-    timers.set(handle, { kind: "timeout", callback, delay, args });
-    return handle;
-  }
-
-  function fakeSetInterval(callback, delay = 0, ...args) {
-    const handle = nextHandle++;
-    timers.set(handle, { kind: "interval", callback, delay, args });
-    queueMicrotask(() => readyDeferred.resolve());
-    return handle;
-  }
-
-  function fakeClearTimer(handle) {
-    timers.delete(handle);
-  }
-
-  function fakeRequestAnimationFrame(callback) {
-    const handle = nextHandle++;
-    animationFrames.set(handle, callback);
-    return handle;
-  }
-
-  function globalAddEventListener(type, listener) {
-    addListener(globalListeners, type, listener);
-  }
-
-  function globalRemoveEventListener(type, listener) {
-    removeListener(globalListeners, type, listener);
-  }
-
-  defineGlobal("browser", extensionApi);
-  defineGlobal("chrome", undefined);
-  defineGlobal("document", document);
-  const fakeLocation = {
-    pathname: options.pathname ?? "/shorts/example",
-    href: options.href ?? "https://www.youtube.com/shorts/example",
-  };
-  defineGlobal("location", fakeLocation);
-  defineGlobal("MutationObserver", FakeMutationObserver);
-  defineGlobal("Element", FakeElement);
-  defineGlobal("HTMLElement", FakeHTMLElement);
-  defineGlobal("KeyboardEvent", FakeKeyboardEvent);
-  defineGlobal("innerWidth", options.innerWidth ?? 1000);
-  defineGlobal("innerHeight", options.innerHeight ?? 1000);
-  defineGlobal("requestAnimationFrame", fakeRequestAnimationFrame);
-  defineGlobal("setTimeout", fakeSetTimeout);
-  defineGlobal("clearTimeout", fakeClearTimer);
-  defineGlobal("setInterval", fakeSetInterval);
-  defineGlobal("clearInterval", fakeClearTimer);
-  defineGlobal("addEventListener", globalAddEventListener);
-  defineGlobal("removeEventListener", globalRemoveEventListener);
-
-  function defineGlobal(key, value) {
-    Object.defineProperty(globalThis, key, {
-      configurable: true,
-      writable: true,
-      value,
-    });
-  }
-
-  function restoreDescriptors() {
-    for (const key of [...globalKeys].reverse()) {
-      const descriptor = descriptors.get(key);
-      if (descriptor) {
-        Object.defineProperty(globalThis, key, descriptor);
-      } else {
-        delete globalThis[key];
-      }
-    }
-  }
 
   const env = {
-    listenersReady: listenersReadyDeferred.promise,
-    ready: readyDeferred.promise,
+    document,
     storageWrites,
     get queryCount() {
       return queryCount;
     },
-    get pendingTimers() {
-      return [...timers.entries()].map(([handle, { kind, delay }]) => ({
-        handle,
-        kind,
-        delay,
-      }));
+    get pendingFrames() {
+      return frames.length;
     },
-    runTimer(handle) {
-      const timer = timers.get(handle);
-      if (!timer) throw new Error(`timer ${handle} is not active`);
-      if (timer.kind === "timeout") timers.delete(handle);
-      timer.callback(...timer.args);
+    timers: (kind, delay) =>
+      [...timers.values()].filter((t) => t.kind === kind && t.delay === delay),
+    runTimer({ kind, handle, callback }) {
+      if (kind === "timeout") timers.delete(handle);
+      callback();
     },
-    dispatchGlobalEvent(type) {
-      for (const listener of [...(globalListeners.get(type) ?? [])]) {
-        listener({ type });
-      }
+    runFrames() {
+      for (const callback of frames.splice(0)) callback();
     },
-    get pendingAnimationFrames() {
-      return animationFrames.size;
+    /** Change the URL without any navigation event. */
+    setPath(next) {
+      location.pathname = next.split("?")[0];
+      location.href = `https://www.youtube.com${next}`;
     },
-    location: fakeLocation,
-    resolveStorageGet(value = stored) {
-      if (storageSettled) return;
-      storageSettled = true;
-      storageDeferred.resolve({ ...value });
+    navigate(next) {
+      env.setPath(next);
+      window.dispatchEvent(new Event("yt-navigate-finish"));
     },
-    /** Resolves with the listener's response, which may arrive later. */
-    sendMessage(message) {
-      return new Promise((resolve) => {
-        for (const listener of runtimeListeners) listener(message, {}, resolve);
-      });
-    },
-    dispatchKey(init = {}) {
-      const event = new FakeKeyboardEvent("keydown", init);
-      for (const listener of [...(globalListeners.get("keydown") ?? [])]) {
-        listener(event);
-        if (event.immediatePropagationStopped) break;
-      }
+    mutate: () => onMutation(),
+    /** Resolves with the script's response. */
+    send: (type, value) =>
+      new Promise((resolve) => onMessage({ type, value }, {}, resolve)),
+    /** Resolves with the event once the script has acted on it. */
+    async press(key, { code = "", target = null, altGraph, ...init } = {}) {
+      const event = new Event("keydown", { cancelable: true });
+      Object.assign(event, { key, code, ...init });
+      event.getModifierState = () => altGraph === true;
+      Object.defineProperty(event, "target", { value: target });
+      window.dispatchEvent(event);
+      await flush();
       return event;
     },
-    triggerMutation(records = []) {
-      for (const observer of mutationObservers) {
-        if (observer.connected) observer.callback(records, observer);
-      }
-    },
-    async flushAnimationFrames() {
-      while (animationFrames.size > 0) {
-        const callbacks = [...animationFrames.values()];
-        animationFrames.clear();
-        for (const callback of callbacks) callback(performance.now());
-        await Promise.resolve();
-      }
-    },
-    emitStorageChange(changes, area = "local") {
-      for (const listener of storageListeners) listener(changes, area);
-    },
-    async restore() {
-      if (restored) return;
-      restored = true;
-      if (!storageSettled) env.resolveStorageGet();
-      await env.ready;
-      for (const observer of mutationObservers) observer.disconnect();
-      for (const video of videos) video.clearEventListeners?.();
-      runtimeListeners.length = 0;
-      storageListeners.length = 0;
-      globalListeners.clear();
-      animationFrames.clear();
-      timers.clear();
-      restoreDescriptors();
+    async changeStorage(changes) {
+      onStorageChange(changes, "local");
+      await flush();
     },
   };
+  env.setPath(path);
 
-  try {
-    await import(`../../src/content.js?run=${++contentScriptRuns}`);
-  } catch (error) {
-    restoreDescriptors();
-    throw error;
-  }
-
-  return env;
-}
-
-function addListener(listeners, type, listener) {
-  const entries = listeners.get(type) ?? [];
-  entries.push(listener);
-  listeners.set(type, entries);
-}
-
-function removeListener(listeners, type, listener) {
-  const entries = listeners.get(type) ?? [];
-  listeners.set(
-    type,
-    entries.filter((entry) => entry !== listener),
-  );
-}
-
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise;
-    reject = rejectPromise;
+  const restore = replaceGlobals({
+    browser: {
+      runtime: {
+        onMessage: { addListener: (listener) => (onMessage = listener) },
+      },
+      storage: {
+        local: {
+          get: async () => options.storageRead ?? stored,
+          set: async (value) => void storageWrites.push(value),
+        },
+        onChanged: { addListener: (listener) => (onStorageChange = listener) },
+      },
+    },
+    document,
+    location,
+    Element: FakeElement,
+    MutationObserver: class {
+      constructor(callback) {
+        onMutation = callback;
+      }
+      observe() {}
+    },
+    innerWidth: 1000,
+    innerHeight: 1000,
+    requestAnimationFrame: (callback) => frames.push(callback),
+    setTimeout: addTimer("timeout"),
+    clearTimeout: clearTimer,
+    setInterval: addTimer("interval"),
+    clearInterval: clearTimer,
+    addEventListener: window.addEventListener.bind(window),
+    removeEventListener: window.removeEventListener.bind(window),
   });
-  return { promise, resolve, reject };
+  try {
+    await import(`../../src/content.js?run=${++runs}`);
+    await flush();
+    await body(env);
+  } finally {
+    await flush();
+    restore();
+  }
 }
